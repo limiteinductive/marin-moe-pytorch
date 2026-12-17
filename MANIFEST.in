@@ -1,0 +1,4 @@
+include DATA.md results.json training-traces.csv
+include scripts/holmes.py scripts/stage_marin_data.py scripts/benchmark.py scripts/check_kl.py
+include tiny.py
+include tests/*.py

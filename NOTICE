@@ -1,0 +1,20 @@
+Marin MoE in PyTorch
+Copyright (c) 2026 Benjamin Trom
+
+Original code in this project is released under the MIT License (LICENSE).
+
+This implementation follows the Marin team's Grug MoE architecture,
+May training recipe, optimizer and evaluation conventions.
+https://github.com/marin-community/marin/tree/923b10e70ca5af3f41ca88112f6de14d50753302/experiments/grug/moe
+Copyright The Marin Authors. Apache License, Version 2.0 (LICENSE-Marin).
+
+The PyTorch implementation uses native PyTorch modules, FSDP2, custom
+kernels and a separate data pipeline. Any material adapted from Marin
+remains subject to its Apache 2.0 terms. The data and tokenizer are
+downloaded separately and remain subject to their respective terms.
+
+The small example downloads The Adventures of Sherlock Holmes by
+Arthur Conan Doyle, Project Gutenberg eBook 1661, from the GITenberg
+archive. The book is in the public domain in the United States. The
+source file includes the Project Gutenberg license and is not bundled.
+https://www.gutenberg.org/ebooks/1661
