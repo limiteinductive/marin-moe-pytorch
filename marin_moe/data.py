@@ -4,6 +4,7 @@ Training and native eval store content only and insert explicit boundaries.
 The separate Levanter eval format includes boundaries in the token stream.
 """
 
+import hashlib
 import json
 import struct
 from concurrent.futures import ThreadPoolExecutor
@@ -186,12 +187,57 @@ def feistel_permute(index: int, n: int, keys: tuple[int, int, int, int]) -> int:
             return x
 
 
+def load_levanter_tokenizer(path):
+    """Pin both the BPE merges and the special-token definitions for training."""
+    from tokenizers import Tokenizer
+
+    raw = Path(path).expanduser().read_bytes()
+    if hashlib.sha256(raw).hexdigest() != (
+        "76e48799b099d43365bd24ccd8ecc5aedac831718da780552f03b0a6eb4412aa"
+    ):
+        raise ValueError(
+            f"Expected tokenizer.json from {TOKENIZER}@{TOKENIZER_REVISION}"
+        )
+    tokenizer = Tokenizer.from_str(raw.decode())
+    tokenizer.encode_special_tokens = False  # Recognize literal special tokens.
+    tokenizer.no_padding()
+    tokenizer.no_truncation()
+    return tokenizer
+
+
+def _packed_rows(inputs, eos, *, next_tokens=None, count=None):
+    """Build predictions and attention segments from complete rows.
+
+    Levanter scores every in-row pair. Native training supplies the next
+    token after each row cut and excludes predictions made from EOS.
+    """
+    targets = torch.full_like(inputs, -100)
+    targets[:, :-1] = inputs[:, 1:]
+    if next_tokens is not None:
+        targets[:, -1] = next_tokens
+        targets.masked_fill_(eos, -100)
+
+    # Every row starts fresh. An EOS belongs to the document it ends.
+    starts = torch.ones_like(eos)
+    starts[:, 1:] = eos[:, :-1]
+    valid = torch.ones_like(eos)
+    if count is not None:  # Levanter eval may pad the final batch with whole rows.
+        valid[count:] = False
+        targets[count:] = -100
+        starts[count:] = False
+        eos[count:] = False
+    return PackedBatch(inputs, targets, TokenMetadata(valid, starts, eos))
+
+
 class PackedDocumentStream:
     """Token-weighted mix with per-source cursors and deterministic resume.
 
     All docs may span row boundaries, resetting metadata at each continuation
-    (without inserting extra BOS tokens). No targets cross EOS/BOS. Per-source positions and offsets
-    identify the next unread token.
+    (without inserting extra BOS tokens). By default, predict across a row cut
+    but never past a document end. levanter_targets reverses those two choices
+    without changing the input stream or attention. A pinned levanter_tokenizer
+    also retokenizes each document with Marin's space before EOS. It changes
+    row cuts. Per-source positions and offsets identify the next unread token.
     Data shards must have consistent non-overlapping rank assignments.
     """
 
@@ -209,6 +255,8 @@ class PackedDocumentStream:
         seed=0,
         stream_tag: str = "branch_a",
         global_bs: int | None = None,
+        levanter_targets: bool = False,
+        levanter_tokenizer=None,
     ):
         if seq_len < 2 or not 0 <= rank < world_size or not sources:
             raise ValueError("Invalid packing geometry")
@@ -235,6 +283,10 @@ class PackedDocumentStream:
         )
         self.rank, self.world_size, self.seed = rank, world_size, seed
         self.stream_tag, self.global_bs = stream_tag, global_bs
+        if levanter_tokenizer is not None and (bos_id, eos_id) != (128000, 128001):
+            raise ValueError("Levanter tokenization requires Llama-3 boundaries")
+        self.levanter_tokenizer = levanter_tokenizer
+        self.levanter_targets = levanter_targets or levanter_tokenizer is not None
         self._keys = {}
         self.positions = dict.fromkeys(sources, 0)
         self.tokens = dict.fromkeys(sources, 0)
@@ -259,6 +311,8 @@ class PackedDocumentStream:
                     world_size=global_bs,
                     seed=seed,
                     stream_tag=stream_tag,
+                    levanter_targets=levanter_targets,
+                    levanter_tokenizer=levanter_tokenizer,
                 )
                 # Stagger the mixture so rows don't all start with the same source.
                 for name, weight in self.weights.items():
@@ -288,9 +342,17 @@ class PackedDocumentStream:
             if self._lanes is not None
             else None,
             "ordering_version": 3,
+            "levanter_targets": self.levanter_targets,
+            "levanter_tokenization": self.levanter_tokenizer is not None,
         }
 
     def load_state_dict(self, state):
+        if state.get("levanter_tokenization", False) != (
+            self.levanter_tokenizer is not None
+        ):
+            raise ValueError("Training tokenization changed on exact resume")
+        if state.get("levanter_targets", False) != self.levanter_targets:
+            raise ValueError("Training targets changed on exact resume")
         current = self.state_dict()
         if any(
             state.get(k) != current[k]
@@ -336,12 +398,20 @@ class PackedDocumentStream:
             self._keys[name] = cached
         slot = self.rank + i * self.world_size
         document = source[feistel_permute(slot, m, cached[1])]
-        doc = [self.bos_id, *map(int, document), self.eos_id]
+        if self.levanter_tokenizer is None:
+            doc = [self.bos_id, *map(int, document), self.eos_id]
+        else:
+            # Decode the complete, untruncated v3 document. Appending ID 220
+            # would miss whitespace merges and literal special tokens.
+            tok = self.levanter_tokenizer
+            text = tok.decode(document, skip_special_tokens=False)
+            encoded = tok.encode(text + " <|end_of_text|>", add_special_tokens=False)
+            doc = [self.bos_id, *encoded.ids]
         self._documents[name] = (self.positions[name], doc)
         return doc
 
     def _row(self):
-        x, y, bos, eos = [], [], [], []
+        x, ends = [], []
         while len(x) < self.seq_len:
             # Finish a split document at column zero before sampling another
             # source. Its partial row was already charged to the mixture debt.
@@ -360,26 +430,14 @@ class PackedDocumentStream:
             chunk = doc[offset:end]
             full = end == len(doc)
             x.extend(chunk)
-            y.extend(
-                doc[offset + 1 : min(end + 1, len(doc))] + ([-100] if full else [])
-            )
-            # A window is a fresh attention/router segment, even when the
-            # first input is a content token rather than the literal BOS ID.
-            bos.extend([True] + [False] * (len(chunk) - 1))
-            eos.extend([False] * (len(chunk) - 1) + [full])
+            if full:
+                ends.append(len(x) - 1)
             self.tokens[name] += len(chunk)
             self.offsets[name] = 0 if full else end
             self.positions[name] += int(full)
             if not full:
                 break
-        m = TokenMetadata(
-            *(torch.tensor(v, dtype=torch.bool) for v in ([True] * len(x), bos, eos))
-        )
-        return (
-            torch.tensor(x),
-            torch.tensor(y),
-            m,
-        )
+        return x, ends, -100 if full else doc[end]
 
     def batch(self, batch_size):
         if batch_size <= 0:
@@ -390,17 +448,18 @@ class PackedDocumentStream:
             rows = [lane._row() for lane in self._lanes]
         else:
             rows = [self._row() for _ in range(batch_size)]
-        m = TokenMetadata(
-            *(
-                torch.stack([getattr(r[2], k) for r in rows])
-                for k in ("is_valid", "is_bos", "is_eos")
-            )
-        )
-        return PackedBatch(
-            torch.stack([r[0] for r in rows]),
-            torch.stack([r[1] for r in rows]),
-            m,
-        )
+        tokens, ends, following = zip(*rows)
+        inputs = torch.tensor(tokens)
+        if self.levanter_tokenizer is not None:
+            # Literal EOS inside the text also resets attention.
+            eos = inputs == self.eos_id
+        else:
+            # Custom content IDs can equal a marker without ending a document.
+            eos = torch.zeros_like(inputs, dtype=torch.bool)
+            for row, indices in enumerate(ends):
+                eos[row, indices] = True
+        next_tokens = None if self.levanter_targets else torch.tensor(following)
+        return _packed_rows(inputs, eos, next_tokens=next_tokens)
 
 
 def evaluation_batches(
@@ -625,15 +684,7 @@ def levanter_eval_batches(
         if count:
             flat = tokens[first * seq_len : (first + count) * seq_len]
             x[:count] = torch.tensor(flat.reshape(count, seq_len))
-        targets = torch.full_like(x, -100)
-        targets[:count, :-1] = x[:count, 1:]
-        valid = torch.zeros_like(x, dtype=torch.bool)
-        valid[:count] = True
-        eos = valid & (x == eos_id)
-        starts = torch.zeros_like(valid)
-        starts[:count, 0] = True
-        starts[:, 1:] = eos[:, :-1]
-        yield PackedBatch(x, targets, TokenMetadata(valid, starts, eos))
+        yield _packed_rows(x, x == eos_id, count=count)
 
 
 def load_eval_manifest(path, *, train_sources=None):

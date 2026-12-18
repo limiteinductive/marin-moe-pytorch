@@ -1,6 +1,6 @@
 # Marin pretraining and evaluation data
 
-Both reported PyTorch runs used the same nine-source training mixture throughout training, including after the 80% checkpoint. The staging seed and the reported training seed are both 42. The 15.8B target is the number of **content tokens staged**. R1 and R2 consume about 1.44B and 4.42B packed input positions respectively, including document boundary tokens. [Run results](results.json)
+The original R1 and R2 runs used the same nine-source training mixture throughout training, including after the 80% checkpoint. Both used seed 42 for staging and training. The 15.8B target is the number of **content tokens staged**. R1 and R2 consume about 1.44B and 4.42B packed input positions respectively, including document boundary tokens. [Original results](results.json)
 
 ## Stage the data
 
@@ -51,17 +51,52 @@ Staging samples bounded shard prefixes or Parquet row groups to estimate token d
 
 The repository contains the staging recipe, and the upstream datasets retain their own access terms and licenses. A fresh stage can differ from the original payload if the Common Crawl index or served files change. Keep `staging_summary.json` to compare token and offset hashes across your runs. This release does not include the original payloads or their hashes. The evaluation exclusion pass hashes complete tokenized documents. Near duplicates, substrings and broader benchmark contamination are outside that check.
 
+## Training objectives
+
+The training and evaluation flags are independent. Use the same evaluation manifests for every arm. A change in the training labels changes the meaning of training loss.
+
+- **Default** reproduces the four-seed baseline. It masks EOS to BOS and scores the next token after a row cut within a document.
+- **`--levanter-targets`** keeps the input IDs, attention and document order fixed. It scores every adjacent pair within a row, including EOS to BOS, and ignores the last position. R1 scores 131,040 targets per update. [Marin’s training mask](https://github.com/marin-community/marin/blob/dc25e9ae2f43b747e229c987c8e004664cbce9db/lib/levanter/src/levanter/data/text/examples.py#L69-L147)
+- **`--levanter-train-tokenizer PATH`** includes that target rule and reconstructs the [historical training encoding](https://github.com/stanford-crfm/levanter/blob/759a9861abb3/src/levanter/data/text.py#L282-L332). It decodes each complete staged document and tokenizes the text with an appended space and EOS, recognizing literal special tokens. BOS is prepended once. A trailing space can merge with the added space, so simply appending token 220 gives different IDs. This adds CPU work and changes which text fits in a row.
+
+After [staging Levanter evaluation](#stage-and-verify-levanter-evaluation-data), run the following from the checkout. The stager caches the pinned tokenizer. The trainer checks its SHA-256.
+
+```sh
+TOKENIZER=$(python -c 'import os
+from scripts.stage_marin_data import download_tokenizer
+from pathlib import Path
+print(download_tokenizer(Path(os.environ["MARIN_CACHE"]), None))')
+
+torchrun --standalone --nproc-per-node=2 -m marin_moe.train --rung r1 --seed 43 \
+    --manifest "$MARIN_STAGE/manifest_branch_a.json" --micro-batch-size 8 \
+    --levanter-train-tokenizer "$TOKENIZER" --save-every 2500 \
+    --eval-manifest "$MARIN_STAGE/eval_manifest.json" --eval-local-batch 16 \
+    --levanter-eval-manifest "$MARIN_STAGE/levanter_manifest.json"
+```
+
+For the labels-only control, replace `--levanter-train-tokenizer "$TOKENIZER"` with `--levanter-targets`. Omit both flags for the original control. The three commands write to `r1_marin_s43_levanter`, `r1_marin_s43_levanter_targets` and `r1_marin_s43`, respectively. Resume requires the same objective. The original training caches are unavailable. This still uses the PyTorch document sampler, while Marin mixed shuffled, source-specific rows.
+
+### R1 boundary experiment
+
+I trained R1 from initialization twice with seed 43, once with the [original objective](https://github.com/limiteinductive/marin-moe-pytorch/releases/tag/r1-seeds-e71ac41) and once with the command above. Both runs used two H200s, 10,980 updates, the same document pool and sampler, and 32 rows of 4,096 tokens per update. Retokenization changes where rows end, so the same token budget can cover different text. This is one pair of runs.
+
+On the same reconstructed Levanter inputs, Paloma loss fell from **3.7020 to 3.5583** and Uncheatable from **3.3050 to 3.2714** nats per token. [Marin’s published run](https://wandb.ai/marin-community/marin_moe/runs/moe_may_compute_opt_d512_ep1) scored 3.5422 and 3.2395. Native evaluation moved in the opposite direction, from 3.6109 to 3.6533 and 3.2525 to 3.2534. Native documents end directly in EOS, while the new training encoding adds a space before EOS.
+
+Three predictions accounted for **98.5% of the Paloma drop and 87.1% of the Uncheatable drop** on Levanter inputs. These were BOS after EOS, EOS itself and the token immediately before EOS when both targets fell in the same row. For each domain, I divided the loss sum on those targets by the total number of scored targets, then averaged across domains. Scoring only the remaining targets with their own denominator, Paloma moved from 3.6207 to 3.6184 and Uncheatable from 3.2776 to 3.2732. With one pair, we cannot tell how consistent these smaller differences are across seeds.
+
+To isolate the target change, I also branched from the original step-8,784 checkpoint for 128 updates. Levanter Paloma scored 3.8014 with the original objective, 3.6941 with `--levanter-targets` and 3.6608 with both changes. Input IDs and attention masks had identical hashes in the first two branches.
+
 ## Evaluation modes
 
 Run `python -m marin_moe.eval --checkpoint "$CHECKPOINT"` with either or both manifest flags below. A single process can read all shards. To distribute scoring, use `torchrun --nproc-per-node=N -m marin_moe.eval` with the original rank count. The evaluator loads the model from a completed checkpoint directory without opening the training data or restoring the optimizer.
 
 - **Native** (`--eval-manifest "$MARIN_STAGE/eval_manifest.json"`) scores prediction targets within documents and divides by the scored target count.
-- **Historical Marin-style** (add `--marin-eval-compat` to the native command) also scores capped flat windows, up to 4,096 per domain, with an approximate Levanter denominator. Within each window it counts EOS to BOS and an estimated extra space at each document boundary without adding any loss for those tokens. Training skips EOS to BOS. This approximation can make the reported loss look better, especially on short documents. The 144 token IDs that merge with an appended space are [computed from the pinned tokenizer](marin_moe/data.py) and bundled for offline scoring. Reports end in `_marin_compat`.
+- **Historical Marin-style** (add `--marin-eval-compat` to the native command) also scores capped flat windows, up to 4,096 per domain, with an approximate Levanter denominator. Within each window it counts EOS to BOS and an estimated extra space at each document boundary without adding any loss for those tokens. Default training skips EOS to BOS. This approximation can make the reported loss look better, especially on short documents. The 144 token IDs that merge with an appended space are [computed from the pinned tokenizer](marin_moe/data.py) and bundled for offline scoring. Reports end in `_marin_compat`.
 - **Levanter** (`--levanter-eval-manifest "$MARIN_STAGE/levanter_manifest.json"`) prepends BOS and tokenizes the text with an appended space and EOS, with special tokens enabled. It scores every next-token pair within each full window, including EOS to BOS. Attention resets after every EOS. Each domain mean uses the scored target count. The suite macro averages domain means in FP32. Reports end in `_levanter`.
 
 All three modes block attention across documents. The original results show the historical approximate and native scores.
 
-**What the Levanter score measures here.** Training predicts EOS, but never asks the model to predict BOS from EOS. The EOS input embedding gets no gradient in this recipe. The router still counts EOS for balancing. The Levanter protocol tests that untrained transition and also adds a space before EOS. This makes its score useful for checking the upstream protocol, but a change in the score can reflect how often documents end. Use native evaluation to track the objective this trainer optimized.
+**What the Levanter score measures here.** Default training predicts EOS, but never asks the model to predict BOS from EOS. The EOS input embedding gets no gradient in this recipe. The router still counts EOS for balancing. The Levanter protocol tests that untrained transition and also adds a space before EOS. This makes its score useful for checking the upstream protocol, but a change in the score can reflect how often documents end. For ablations with the default trainer, compare native scores on identical inputs.
 
 ### Stage and verify Levanter evaluation data
 

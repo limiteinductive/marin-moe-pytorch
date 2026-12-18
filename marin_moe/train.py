@@ -23,6 +23,7 @@ from .data import (
     BatchPrefetch,
     PackedDocumentStream,
     load_manifest,
+    load_levanter_tokenizer,
 )
 from .distributed import CPContext, init_distributed
 from .eval import (
@@ -327,6 +328,12 @@ def _pretrain(args, *, device, rank, world):
         run_id = f"{args.rung}_marin_s{args.seed}"
         bos, eos = 128000, 128001
         sources, weights = load_manifest(args.manifest)
+    tokenizer = None
+    if args.levanter_train_tokenizer:
+        tokenizer = load_levanter_tokenizer(args.levanter_train_tokenizer)
+        run_id += "_levanter"
+    elif args.levanter_targets:
+        run_id += "_levanter_targets"
     validation = load_validation(args, config, train_sources=sources)
 
     # Ranks that split a sequence read the same rows before slicing them in train_step.
@@ -341,6 +348,8 @@ def _pretrain(args, *, device, rank, world):
         seed=args.seed,
         stream_tag="branch_a",  # Part of the original document shuffle seed.
         global_bs=config.bs,
+        levanter_targets=args.levanter_targets,
+        levanter_tokenizer=tokenizer,
     )
     mesh, cp = init_distributed(device, world, rank, args.cp)
     trainer = Trainer(
@@ -380,6 +389,17 @@ def main():
     )
     parser.add_argument("--backend", choices=["auto", "reference"], default="auto")
     parser.add_argument("--manifest", help="Training mixture manifest")
+    objective = parser.add_mutually_exclusive_group()
+    objective.add_argument(
+        "--levanter-targets",
+        action="store_true",
+        help="Score all next-token pairs within each row, keeping the same training inputs",
+    )
+    objective.add_argument(
+        "--levanter-train-tokenizer",
+        metavar="TOKENIZER_JSON",
+        help="Retokenize complete training documents with Marin's space before EOS and score all pairs within rows",
+    )
     add_eval_arguments(parser)
     parser.add_argument(
         "--checkpoint-dir", help="Defaults to ./checkpoints for full runs"
@@ -403,6 +423,8 @@ def main():
     if args.smoke and not torch.cuda.is_available():
         # Thread pool overhead dominates the tiny matrix multiplies.
         torch.set_num_threads(1)
+    if args.smoke and args.levanter_train_tokenizer:
+        parser.error("--levanter-train-tokenizer requires a staged training manifest")
     if args.smoke and args.manifest:
         parser.error("--smoke uses a synthetic mixture")
     if not args.smoke and not args.manifest:

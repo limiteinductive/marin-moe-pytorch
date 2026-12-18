@@ -107,3 +107,19 @@ def test_smoke_cli_scores_pretokenized_eval_manifest(tmp_path, monkeypatch, caps
         "paloma_marin_compat",
         "uncheatable_marin_compat",
     }
+
+
+def test_levanter_targets_use_a_distinct_run_and_reject_native_resume(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    args = ["trainer", "--smoke", "--until", "1", "--checkpoint-dir", str(tmp_path)]
+    monkeypatch.setattr("sys.argv", args + ["--levanter-targets"])
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["scored_tokens_step"] == 11
+    checkpoint = tmp_path / "smoke_s42_levanter_targets" / "step_1"
+    assert (checkpoint / "complete.json").exists()
+    monkeypatch.setattr("sys.argv", args + ["--resume", str(checkpoint)])
+    with pytest.raises(ValueError, match="targets changed"):
+        main()

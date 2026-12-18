@@ -1,17 +1,29 @@
 # Marin MoE in PyTorch
 
-I trained the two smallest models from [Marin’s May MoE recipe](https://github.com/marin-community/marin/blob/923b10e70ca5af3f41ca88112f6de14d50753302/experiments/grug/moe/README.md#may-recipe-drop-1e18-fit-issue-6074--current-baseline) in PyTorch with seed 42. My Paloma losses were 0.0110 and 0.0037 nats per token above Marin’s published scores. My historical approximation counted some spaces and document transitions at zero loss. Levanter scores them. On the same width-768 checkpoint, changing how I packed and scored the documents moved the result by **0.0483**.
+This is a PyTorch baseline for pretraining ablations on [Marin’s May MoE recipe](https://github.com/marin-community/marin/blob/923b10e70ca5af3f41ca88112f6de14d50753302/experiments/grug/moe/README.md#may-recipe-drop-1e18-fit-issue-6074--current-baseline). The [four-seed R1 release](https://github.com/limiteinductive/marin-moe-pytorch/releases/tag/r1-seeds-e71ac41) has loss at every step. Native Paloma loss averaged **3.6054 ± 0.0045** nats per token across seeds 42–45 (sample SD). Both initialization and data order varied.
+
+For an ablation, run the control and variant with the same seeds, staged data, batch geometry and evaluation inputs. Report the difference for each seed and the mean and sample SD of those differences. [Choose a training objective](DATA.md#training-objectives) before you start. The default keeps the objective used in the four-seed release.
+
+## Comparing with Marin
+
+Marin scores the transition from the end of one document (EOS) to the start of the next (BOS). The default PyTorch run skips it. On reconstructed Levanter evaluation inputs, the four R1 checkpoints averaged **3.6991 ± 0.0065** on Paloma. [Marin’s single published R1 run](https://wandb.ai/marin-community/marin_moe/runs/moe_may_compute_opt_d512_ep1) scored **3.5422**.
+
+I retrained R1 from scratch with seed 43 using `--levanter-train-tokenizer` to match Marin’s document encoding and training targets. Levanter Paloma loss fell from **3.7020 to 3.5583** for that seed. [Predictions at document boundaries](DATA.md#r1-boundary-experiment) accounted for 98.5% of the drop. The four-seed SD above applies only to the original objective.
+
+### Original seed 42 runs
+
+The historical approximation below counted some spaces and document transitions at zero loss. Its small gaps to Marin overstate the agreement. On the same width-768 checkpoint, changing how I packed and scored documents moved the result by **0.0483** nats per token.
 
 | Width | Tokens | GPUs | Marin | PyTorch, historical Marin-style eval | PyTorch, native eval |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 512 | 1.44B | 2 × H200 | [3.5422](https://wandb.ai/marin-community/marin_moe/runs/moe_may_compute_opt_d512_ep1) | 3.5532 | 3.6048 |
 | 768 | 4.42B | 4 × H200 | [3.2273](https://wandb.ai/marin-community/marin_moe/runs/moe_may_compute_opt_d768_ep1) | 3.2310 | 3.2792 |
 
-The PyTorch scores and training traces come from my original research code. I extracted this trainer afterward and ran short H200 profiles at all four sizes. I haven’t repeated either full run with this checkout.
+The PyTorch scores and training traces come from my original research code. I extracted this trainer afterward and ran short H200 profiles at all four sizes. The four fresh R1 runs used the initial public commit. The original R2 trace still comes from the earlier trainer.
 
 Each score is the mean loss across 16 Paloma domains. Lower is better. The two PyTorch columns score the same checkpoint at each width. [results.json](results.json) has all the domain losses, including the seven Uncheatable domains, for the original seed 42 runs.
 
-Training predicts the end of a document (EOS) but skips the transition from EOS to the next document’s start (BOS). Native evaluation does the same. The historical Marin-style evaluator repacks documents into full windows and approximates Levanter’s denominator. Both evaluators prevent attention across documents. Repacking changes where context resets and which targets count. Most of the shift comes from two domains, TwitterAAE and Gab. I haven’t rescored these checkpoints with the [new Levanter inputs](DATA.md#stage-and-verify-levanter-evaluation-data).
+The original runs predicted EOS and skipped EOS to BOS. Native evaluation does the same. The historical Marin-style evaluator repacks documents into full windows and approximates Levanter’s denominator. Both evaluators prevent attention across documents. Repacking changes where context resets and which targets count. Most of the shift comes from two domains, TwitterAAE and Gab. The Levanter rescore above uses the four fresh R1 checkpoints.
 
 ## Run ten steps on a laptop
 
@@ -35,7 +47,7 @@ Start with the loop in [tiny.py](tiny.py). There are two updates at the end of e
 
 The subtle part is what counts as a batch. In [this test](tests/test_train.py), two rows each contain 12 tokens. The first packs three documents and the second holds one. We skip predictions across document boundaries, leaving 9 targets in the first row and 11 in the second. Even if we run the rows separately, [Trainer.train_step](marin_moe/train.py) divides both loss sums by 20. The router sees all 24 input tokens and updates its bias once.
 
-One difference from [Marin’s Grug MoE implementation](https://github.com/marin-community/marin/blob/923b10e70ca5af3f41ca88112f6de14d50753302/experiments/grug/moe/model.py#L592-L612) matters for routing experiments. Marin averages per-device cutoffs. This trainer pools the batch first. Each token has a cutoff, the highest biased score that missed the top k. Each expert ranks tokens by its raw score minus that cutoff and takes the midpoint around its quota. Distributed runs estimate that midpoint with a [two-pass histogram](marin_moe/distributed.py). The next batch can route differently.
+One difference from [Marin’s Grug MoE implementation](https://github.com/marin-community/marin/blob/dc25e9ae2f43b747e229c987c8e004664cbce9db/experiments/grug/moe/model.py#L408-L451) matters for routing experiments. Marin averages per-device cutoffs. This trainer pools the batch first. Each token has a cutoff, the highest biased score that missed the top k. Each expert ranks tokens by its raw score minus that cutoff and takes the midpoint around its quota. Distributed runs estimate that midpoint with a [two-pass histogram](marin_moe/distributed.py). The next batch can route differently.
 
 ### Change one thing
 

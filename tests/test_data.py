@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from marin_moe.data import (
+    load_levanter_tokenizer,
     BatchPrefetch,
     PackedDocumentStream,
     evaluation_batches,
@@ -147,3 +148,87 @@ def test_packing_validates_transitions_even_with_internal_padding(bad_marker):
         bos[3] = False
     with pytest.raises(ValueError, match="BOS"):
         TokenMetadata(valid, bos, eos).check_packing()
+
+
+def test_levanter_targets_change_only_which_pairs_are_scored():
+    # Row one contains an EOS → BOS pair and cuts the second document.
+    # Row two starts mid-document. Its final EOS has no in-row successor.
+    options = dict(sources={"web": [[3, 4]]}, seq_len=6, bos_id=1, eos_id=2)
+    original = PackedDocumentStream(**options).batch(2)
+    changed = PackedDocumentStream(**options, levanter_targets=True).batch(2)
+    assert changed.input_ids.tolist() == [[1, 3, 4, 2, 1, 3], [4, 2, 1, 3, 4, 2]]
+    assert original.target_ids.tolist() == [
+        [3, 4, 2, -100, 3, 4],
+        [2, -100, 3, 4, 2, -100],
+    ]
+    assert changed.target_ids.tolist() == [[3, 4, 2, 1, 3, -100], [2, 1, 3, 4, 2, -100]]
+    assert torch.equal(original.input_ids, changed.input_ids)
+    for key in ("is_valid", "is_bos", "is_eos"):
+        assert torch.equal(
+            getattr(original.metadata, key), getattr(changed.metadata, key)
+        )
+    changed.metadata.check_packing()
+    changed.metadata.check_continuation()
+    assert changed.levanter_equiv_tokens is None
+
+
+def test_legacy_checkpoints_require_original_targets():
+    options = dict(sources={"web": [[3, 4]] * 2}, seq_len=6, global_bs=2)
+    original = PackedDocumentStream(**options)
+    original.batch(2)
+    legacy = original.state_dict()
+    for state in [legacy, *legacy["lanes"]]:
+        del state["levanter_targets"]
+    resumed = PackedDocumentStream(**options)
+    resumed.load_state_dict(legacy)
+    _assert_same_batch(resumed.batch(2), original.batch(2))
+
+    changed = PackedDocumentStream(**options, levanter_targets=True)
+    with pytest.raises(ValueError, match="targets changed"):
+        changed.load_state_dict(legacy)
+    with pytest.raises(ValueError, match="targets changed"):
+        original.load_state_dict(changed.state_dict())
+
+
+def test_retokenize_whole_documents_and_resume_mid_document():
+    from types import SimpleNamespace
+
+    # Synthetic record containing a literal EOS and a trailing space.
+    # The extra space merges into ID 256. No truncation or per-row re-encoding.
+    class Tokenizer:
+        def decode(self, ids, *, skip_special_tokens):
+            assert ids == [64, 27, 91, 408, 3659, 4424, 91, 29, 65, 220]
+            assert not skip_special_tokens
+            return "a<|end_of_text|>b "
+
+        def encode(self, text, *, add_special_tokens):
+            assert text == "a<|end_of_text|>b  <|end_of_text|>"
+            assert not add_special_tokens
+            return SimpleNamespace(ids=[64, 128001, 65, 256, 128001])
+
+    options = dict(
+        sources={"web": [[64, 27, 91, 408, 3659, 4424, 91, 29, 65, 220]] * 2},
+        seq_len=4,
+        global_bs=2,
+    )
+    stream = PackedDocumentStream(**options, levanter_tokenizer=Tokenizer())
+    first = stream.batch(2)
+    assert first.input_ids.tolist() == [[128000, 64, 128001, 65]] * 2
+    assert first.metadata.is_bos.tolist() == [[True, False, False, True]] * 2
+    assert first.target_ids.tolist() == [[64, 128001, 65, -100]] * 2
+    saved = stream.state_dict()
+    restored = PackedDocumentStream(**options, levanter_tokenizer=Tokenizer())
+    restored.load_state_dict(saved)
+    second = restored.batch(2)
+    assert second.input_ids.tolist() == [[256, 128001, 128000, 64]] * 2
+    _assert_same_batch(second, stream.batch(2))
+    with pytest.raises(ValueError, match="tokenization changed"):
+        PackedDocumentStream(**options, levanter_targets=True).load_state_dict(saved)
+
+
+def test_train_tokenizer_requires_pinned_bytes(tmp_path):
+    pytest.importorskip("tokenizers")
+    path = tmp_path / "tokenizer.json"
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="Expected tokenizer.json"):
+        load_levanter_tokenizer(path)

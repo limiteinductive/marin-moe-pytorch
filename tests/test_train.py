@@ -17,13 +17,14 @@ from marin_moe.train import Trainer
 from .bitwise import assert_bitwise, assert_training_state
 
 
-def make_stream(bs):
+def make_stream(bs, *, levanter_targets=False):
     return PackedDocumentStream(
         {"tiny": [[3, 4, 5 + i % 12, 4, 6] for i in range(24)]},
         seq_len=12,
         bos_id=1,
         eos_id=2,
         global_bs=bs,
+        levanter_targets=levanter_targets,
         seed=42,
         stream_tag="branch_a",
     )
@@ -81,13 +82,14 @@ def test_empty_global_batch_cannot_advance_the_optimizer(monkeypatch):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_microbatch_resume_is_bitwise_exact(tmp_path, dtype):
+@pytest.mark.parametrize("levanter_targets", [False, True])
+def test_microbatch_resume_is_bitwise_exact(tmp_path, dtype, levanter_targets):
     config = GrugMoeConfig.smoke(bs=2, backend="auto")
 
     def make_trainer(**kwargs):
         return Trainer(
             config,
-            make_stream(config.bs),
+            make_stream(config.bs, levanter_targets=levanter_targets),
             seed=42,
             micro_batch_size=1,
             storage_dtype=dtype,
@@ -276,9 +278,19 @@ def test_optimizer_experiment_cannot_resume_with_the_wrong_schedule(tmp_path):
     assert_training_state(trainer.model, trainer.optimizer, replay)
 
 
-def test_eos_is_a_target_but_the_eos_input_embedding_has_no_gradient():
-    trainer = Trainer(GrugMoeConfig.smoke(), make_stream(1))
-    trainer.train_step()
+@pytest.mark.parametrize("levanter_targets", [False, True])
+def test_eos_embedding_learns_only_when_post_eos_is_scored(levanter_targets):
+    stream = PackedDocumentStream(
+        {"example": [[3, 4]] * 6},
+        seq_len=12,
+        bos_id=1,
+        eos_id=2,
+        global_bs=2,
+        levanter_targets=levanter_targets,
+    )
+    trainer = Trainer(GrugMoeConfig.smoke(bs=2), stream, micro_batch_size=1)
+    report = trainer.train_step()
+    assert report["scored_tokens_step"] == (22 if levanter_targets else 18)
     eos = trainer.stream.eos_id
     assert trainer.model.output_proj.grad[eos].any()
-    assert not trainer.model.token_embed.weight.grad[eos].any()
+    assert bool(trainer.model.token_embed.weight.grad[eos].any()) == levanter_targets
